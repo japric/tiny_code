@@ -168,6 +168,45 @@ void testEventLoopTimers() {
     CHECK(events.back() == "slow");
 }
 
+// Cancel a pending one-shot timer from another thread before it fires.
+// The loop must run past the canceled deadline so the stale heap node is
+// actually popped (covers REACTOR_POLL lazy-deletion tombstone branch).
+void testCancelPendingFutureTimer() {
+    auto loop = comm::createEventLoop();
+    CHECK(loop->init());
+
+    std::vector<std::string> events;
+    bool future_fired = false;
+
+    // Far-future one-shot timer to be canceled before it fires.
+    const uint64_t future_id = loop->scheduleTimer(
+        [&]() { future_fired = true; events.push_back("future"); },
+        std::chrono::milliseconds(80),
+        false);
+    CHECK(future_id != 0);
+
+    // Cancel it from another thread shortly after run() begins.
+    std::thread canceller([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        loop->cancelTimer(future_id);
+    });
+
+    // Stop the loop only after the canceled timer's deadline has passed, so the
+    // stale heap node is popped and甄别为墓碑 in the REACTOR_POLL path.
+    loop->scheduleTimer(
+        [&]() { events.push_back("stop"); loop->stop(); },
+        std::chrono::milliseconds(150),
+        false);
+
+    CHECK(loop->run());
+    canceller.join();
+
+    CHECK(!future_fired);
+    // "stop" present, "future" absent.
+    CHECK(events.size() == 1);
+    CHECK(events.back() == "stop");
+}
+
 void testMessageBusPubSubAndReentrancy() {
     auto bus = comm::IMessageBus::create();
 
@@ -309,6 +348,7 @@ int main() {
     testBuiltinModulesAndEndToEnd();
     testEventLoopPostStopAndExceptionIsolation();
     testEventLoopTimers();
+    testCancelPendingFutureTimer();
     testMessageBusPubSubAndReentrancy();
     testTopicPublisherDeduplication();
     testSymmetricShutdownOrder();

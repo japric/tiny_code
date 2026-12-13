@@ -26,7 +26,7 @@ public:
     virtual void cancelTimer(uint64_t id) = 0;
 };
 
-// Creates ReactorLoop or QueueLoop based on COMM_LOOP_MODE
+// Creates ReactorLoop, ReactorPollLoop, or QueueLoop based on COMM_LOOP_MODE
 std::shared_ptr<IEventLoop> createEventLoop();
 const char* eventLoopModeName();
 

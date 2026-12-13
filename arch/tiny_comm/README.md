@@ -4,7 +4,7 @@
 
 1. 统一应用容器与模块生命周期管理 (`Application` + `IModule`): 编译期组装模块, 统一管理初始化、启动与停止
 2. 两种模块注册方式 (`EXPLICIT` 手动集中注册 / `STATIC_AUTO` 利用静态初始化自动注册)
-3. 两种事件循环实现 (`REACTOR` 基于 `select` + 管道自唤醒 / `QUEUE` 基于 `mutex` + `condition_variable` 的任务队列)
+3. 三种事件循环实现 (`REACTOR` 基于 `select` + 管道自唤醒 / `REACTOR_POLL` 基于 `poll` + 管道自唤醒 + 最小堆定时器 / `QUEUE` 基于 `mutex` + `condition_variable` 的任务队列)
 4. 锁外回调 (Callbacks Outside Locks): 锁内交换队列或拷贝快照, 解锁后执行回调, 避免回调里再次操作总线或队列导致死锁
 5. 发布-订阅消息总线 (`IMessageBus` 支持精确/通配符订阅与通过订阅句柄取消订阅, `TopicPublisher<T>` 仅在值变化时发送, 避免重复推送)
 6. 传输层抽象解耦与纯 C 接口封装 (`ITransport` / `LoopbackTransport` + `comm_c_api.h`)
@@ -22,6 +22,7 @@
 | `include/transport/transport.hpp` | `ITransport` 传输层抽象接口与内存回环实现 `LoopbackTransport` (用于本地收发测试) |
 | `include/api/comm_c_api.h` | 供 C 语言或跨语言调用的纯 C 接口 (`extern "C"`) |
 | `src/core/reactor_loop.cpp` | 基于 `select` 与非阻塞管道自唤醒的轻量事件循环 (用于多线程安全唤醒) |
+| `src/core/reactor_poll_loop.cpp` | 基于 `poll` + 非阻塞管道自唤醒 + 最小堆定时器的轻量事件循环 |
 | `src/core/queue_loop.cpp` | `mutex` + `condition_variable` 任务队列事件循环 |
 | `src/core/registry.cpp` | 模块注册表实现 |
 | `src/core/application.cpp` | 按顺序启动、按逆序停止模块与传输层 (对称启停) |
@@ -38,7 +39,7 @@
 ## 编译开关
 
 - `COMM_REG_MODE`: `EXPLICIT` (默认) 或 `STATIC_AUTO`
-- `COMM_LOOP_MODE`: `REACTOR` (默认) 或 `QUEUE`
+- `COMM_LOOP_MODE`: `REACTOR` (默认), `REACTOR_POLL` 或 `QUEUE`
 
 ## 构建与测试
 

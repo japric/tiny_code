@@ -1,9 +1,8 @@
 #include "core/event_loop.hpp"
+#include "self_pipe.hpp"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <sys/select.h>
-#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -27,44 +26,22 @@ public:
 
     ReactorLoop() = default;
 
+    // stop() only requests stop (no join); the caller must ensure run() and any
+    // other concurrent calls have returned before destruction. wake_pipe_ is
+    // closed by its own destructor after stop() above, never before.
     ~ReactorLoop() override {
         stop();
-        if (read_fd_ != -1) {
-            ::close(read_fd_);
-            read_fd_ = -1;
-        }
-        if (write_fd_ != -1) {
-            ::close(write_fd_);
-            write_fd_ = -1;
-        }
     }
 
     bool init() override {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (read_fd_ != -1 && write_fd_ != -1) {
-            return true;
-        }
-        int fds[2] = {-1, -1};
-        if (::pipe(fds) != 0) {
-            return false;
-        }
-        for (int i = 0; i < 2; ++i) {
-            int flags = ::fcntl(fds[i], F_GETFL, 0);
-            if (flags == -1 || ::fcntl(fds[i], F_SETFL, flags | O_NONBLOCK) == -1) {
-                ::close(fds[0]);
-                ::close(fds[1]);
-                return false;
-            }
-        }
-        read_fd_ = fds[0];
-        write_fd_ = fds[1];
-        return true;
+        return wake_pipe_.open();
     }
 
     bool run() override {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (read_fd_ == -1 || write_fd_ == -1) {
+            if (!wake_pipe_.isOpen()) {
                 return false;
             }
             if (running_.load(std::memory_order_acquire) || has_run_) {
@@ -81,7 +58,7 @@ public:
         while (running_.load(std::memory_order_acquire)) {
             fd_set readfds;
             FD_ZERO(&readfds);
-            FD_SET(read_fd_, &readfds);
+            FD_SET(wake_pipe_.readFd(), &readfds);
 
             struct timeval timeout {};
             struct timeval* timeout_ptr = nullptr;
@@ -106,7 +83,7 @@ public:
                 }
             }
 
-            int ret = ::select(read_fd_ + 1, &readfds, nullptr, nullptr, timeout_ptr);
+            int ret = ::select(wake_pipe_.readFd() + 1, &readfds, nullptr, nullptr, timeout_ptr);
             if (ret < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -115,7 +92,7 @@ public:
                 break;
             }
 
-            drainPipe();
+            wake_pipe_.drain();
             processTasks();
             if (!running_.load(std::memory_order_acquire)) {
                 break;
@@ -123,7 +100,7 @@ public:
             processTimers();
         }
 
-        drainPipe();
+        wake_pipe_.drain();
         running_.store(false, std::memory_order_release);
         return ok;
     }
@@ -138,7 +115,7 @@ public:
             active_ = false;
             running_.store(false, std::memory_order_release);
         }
-        wakeup();
+        wake_pipe_.wake();
     }
 
     void post(Task task) override {
@@ -152,7 +129,7 @@ public:
             }
             task_queue_.push(std::move(task));
         }
-        wakeup();
+        wake_pipe_.wake();
     }
 
     uint64_t scheduleTimer(Task cb, Duration delay, bool repeat) override {
@@ -171,7 +148,7 @@ public:
             timers_.emplace(id, std::move(timer));
             timer_set_.emplace(expire, id);
         }
-        wakeup();
+        wake_pipe_.wake();
         return id;
     }
 
@@ -193,21 +170,6 @@ private:
         bool repeat;
         Task callback;
     };
-
-    void wakeup() {
-        int fd = write_fd_;
-        if (fd != -1) {
-            const char byte = 'w';
-            ssize_t n = ::write(fd, &byte, 1);
-            (void)n; // Ignore EAGAIN when pipe buffer is already full
-        }
-    }
-
-    void drainPipe() {
-        char buf[128];
-        while (::read(read_fd_, buf, sizeof(buf)) > 0) {
-        }
-    }
 
     void processTasks() {
         std::queue<Task> pending;
@@ -283,8 +245,7 @@ private:
         }
     }
 
-    int read_fd_{-1};
-    int write_fd_{-1};
+    detail::SelfPipe wake_pipe_;
     std::atomic<bool> running_{false};
     bool has_run_{false};
     bool active_{true};
